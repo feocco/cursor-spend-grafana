@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cursor-spend-grafana"
+version = "0.1.0"
+description = "Unofficial Grafana dashboard of Cursor team spend."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "requests>=2.32.4",
+  "psycopg[binary]==3.2.3",
+]
+
+[project.optional-dependencies]
+dev = [
+  "ruff==0.17.6",
+  "pyright==1.1.414",
+]
+
+# collector.py is a script. Docker installs collector/requirements.txt.
+# An empty package list keeps `pip install -e .` from adding that script to the import path.
+[tool.setuptools]
+packages = []
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["collector", "dev", "grafana"]
+# Ruff formats Python fences in Markdown. The manager-rollup snippet is a paste-in
+# example, so leave that file out of lint and format. `docs` alone does not match
+# the nested file for the formatter; the glob does.
+extend-exclude = ["docs/**"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+include = ["collector", "dev", "grafana"]
+venvPath = "."
+venv = ".venv"
+# dev/test_collector.py inserts collector/ on sys.path and imports the script as a module.
+extraPaths = ["collector"]

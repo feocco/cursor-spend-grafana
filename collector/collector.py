@@ -17,8 +17,9 @@ import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import LiteralString, Self, cast
 
 import psycopg
 import requests
@@ -47,8 +48,16 @@ MIN_INTERVAL = {"usage": 60 / 45, "analytics": 60 / 75, "admin": 60 / 15}
 # Fields that identify an event but never change after it is filed. Token counts and
 # chargedCents grow while long agent runs continue, so they must stay out of the key.
 NATURAL_KEY_FIELDS = (
-    "timestamp", "userEmail", "serviceAccountId", "cloudAgentId", "automationId",
-    "conversationId", "model", "kind", "maxMode", "isTokenBasedCall",
+    "timestamp",
+    "userEmail",
+    "serviceAccountId",
+    "cloudAgentId",
+    "automationId",
+    "conversationId",
+    "model",
+    "kind",
+    "maxMode",
+    "isTokenBasedCall",
 )
 
 
@@ -86,20 +95,37 @@ class CursorApi:
             self._throttle(bucket)
             self.requests[bucket] += 1
             try:
-                resp = self.session.request(method, self.base_url + path, params=params, json=body, timeout=180)
+                resp = self.session.request(
+                    method, self.base_url + path, params=params, json=body, timeout=180
+                )
             except requests.RequestException as exc:
-                delay = min(2 ** attempt, 60) * RATE_SCALE
-                log.warning("%s %s network error (%s); retry %d in %.0fs", method, path, type(exc).__name__, attempt, delay)
+                delay = min(2**attempt, 60) * RATE_SCALE
+                log.warning(
+                    "%s %s network error (%s); retry %d in %.0fs",
+                    method,
+                    path,
+                    type(exc).__name__,
+                    attempt,
+                    delay,
+                )
                 time.sleep(delay)
                 continue
             if resp.status_code == 429:
                 delay = float(resp.headers.get("Retry-After") or DEFAULT_RETRY_AFTER)
-                log.warning("%s %s 429; honoring Retry-After %.0fs (attempt %d)", method, path, delay, attempt)
+                log.warning(
+                    "%s %s 429; honoring Retry-After %.0fs (attempt %d)",
+                    method,
+                    path,
+                    delay,
+                    attempt,
+                )
                 time.sleep(delay)
                 continue
             if resp.status_code >= 500:
-                delay = min(2 ** attempt, 60) * RATE_SCALE
-                log.warning("%s %s %d; retry %d in %.0fs", method, path, resp.status_code, attempt, delay)
+                delay = min(2**attempt, 60) * RATE_SCALE
+                log.warning(
+                    "%s %s %d; retry %d in %.0fs", method, path, resp.status_code, attempt, delay
+                )
                 time.sleep(delay)
                 continue
             if resp.status_code >= 400:
@@ -135,7 +161,9 @@ class WindowResult:
     complete: bool
 
 
-def fetch_usage_window(api: CursorApi, start_ms: int, end_ms: int, max_passes: int = 3) -> WindowResult:
+def fetch_usage_window(
+    api: CursorApi, start_ms: int, end_ms: int, max_passes: int = 3
+) -> WindowResult:
     """Pages shift while a live window is read, so a pass can return duplicates and skip rows.
     Re-read until the deduped set reaches the API's own count, merging later copies over earlier."""
     events: dict[str, dict] = {}
@@ -143,7 +171,10 @@ def fetch_usage_window(api: CursorApi, start_ms: int, end_ms: int, max_passes: i
     for _ in range(max_passes):
         page = 1
         while True:
-            data = api.post(USAGE_PATH, {"startDate": start_ms, "endDate": end_ms, "page": page, "pageSize": 1000})
+            data = api.post(
+                USAGE_PATH,
+                {"startDate": start_ms, "endDate": end_ms, "page": page, "pageSize": 1000},
+            )
             rows = data.get("usageEvents") or []
             raw_rows += len(rows)
             for row in rows:
@@ -155,16 +186,18 @@ def fetch_usage_window(api: CursorApi, start_ms: int, end_ms: int, max_passes: i
         # Without the API's count a window can't be proven complete, and a complete window deletes rows.
         if api_total is not None and len(events) >= api_total:
             return WindowResult(events, api_total, raw_rows, True)
-        log.info("window %s: %d unique < API total %d; re-reading", iso(start_ms), len(events), api_total)
+        log.info(
+            "window %s: %d unique < API total %d; re-reading", iso(start_ms), len(events), api_total
+        )
     return WindowResult(events, api_total, raw_rows, False)
 
 
 def iso(ms: int) -> str:
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat(timespec="seconds")
+    return datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat(timespec="seconds")
 
 
 def day_start_ms(d: date) -> int:
-    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
+    return int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp() * 1000)
 
 
 def chunks(start_ms: int, end_ms: int, size_ms: int):
@@ -180,7 +213,7 @@ class Store:
     def __init__(self, dsn: str = DATABASE_URL):
         self.conn = psycopg.connect(dsn, autocommit=False)
 
-    def __enter__(self) -> Store:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -189,7 +222,8 @@ class Store:
     def migrate(self) -> None:
         with self.conn.transaction():
             self.conn.execute("SELECT pg_advisory_xact_lock(42)")
-            self.conn.execute(SCHEMA_SQL.read_text())
+            # Loaded from disk, so it is not a string literal. The cast is for the type checker only.
+            self.conn.execute(cast(LiteralString, SCHEMA_SQL.read_text()))
 
     def start_run(self, job: str, start_ms: int | None = None, end_ms: int | None = None) -> int:
         with self.conn.transaction():
@@ -197,9 +231,17 @@ class Store:
                 "INSERT INTO collector_runs (job, window_start, window_end) VALUES (%s, to_timestamp(%s / 1000.0), to_timestamp(%s / 1000.0)) RETURNING id",
                 (job, start_ms, end_ms),
             ).fetchone()
+        assert row is not None
         return row[0]
 
-    def finish_run(self, run_id: int, status: str, fetched: int | None = None, new: int | None = None, error: str | None = None) -> None:
+    def finish_run(
+        self,
+        run_id: int,
+        status: str,
+        fetched: int | None = None,
+        new: int | None = None,
+        error: str | None = None,
+    ) -> None:
         self.conn.rollback()
         with self.conn.transaction():
             self.conn.execute(
@@ -209,7 +251,8 @@ class Store:
 
     def watermark(self, source: str) -> int | None:
         row = self.conn.execute(
-            "SELECT (extract(epoch FROM complete_through) * 1000)::bigint FROM sync_watermarks WHERE source = %s", (source,)
+            "SELECT (extract(epoch FROM complete_through) * 1000)::bigint FROM sync_watermarks WHERE source = %s",
+            (source,),
         ).fetchone()
         self.conn.rollback()
         return row[0] if row else None
@@ -227,13 +270,17 @@ class Store:
         """Returns (new_rows, stale_rows_deleted). Existing rows take the latest payload,
         so chargedCents that grew since the last pull overwrite the old value."""
         with self.conn.transaction():
-            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS incoming (event_key text PRIMARY KEY, raw jsonb) ON COMMIT DELETE ROWS")
+            self.conn.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS incoming (event_key text PRIMARY KEY, raw jsonb) ON COMMIT DELETE ROWS"
+            )
             with self.conn.cursor().copy("COPY incoming (event_key, raw) FROM STDIN") as cp:
                 for key, ev in result.events.items():
                     cp.write_row((key, json.dumps(ev)))
-            new = self.conn.execute(
+            new_row = self.conn.execute(
                 "SELECT count(*) FROM incoming i WHERE NOT EXISTS (SELECT 1 FROM usage_events u WHERE u.event_key = i.event_key)"
-            ).fetchone()[0]
+            ).fetchone()
+            assert new_row is not None
+            new = new_row[0]
             self.conn.execute(
                 """INSERT INTO usage_events (event_key, raw) SELECT event_key, raw FROM incoming
                    ON CONFLICT (event_key) DO UPDATE SET raw = EXCLUDED.raw, last_seen_at = now()"""
@@ -250,12 +297,25 @@ class Store:
 
     def replace_members(self, members: list[dict]) -> None:
         """Panels join members by email, so keep one row per email and let the current member win."""
-        by_email = {m["email"].lower(): m for m in sorted(members, key=lambda m: not m.get("isRemoved"))}
+        by_email = {
+            m["email"].lower(): m for m in sorted(members, key=lambda m: not m.get("isRemoved"))
+        }
         with self.conn.transaction():
             self.conn.execute("DELETE FROM members")
-            with self.conn.cursor().copy("COPY members (id, email, name, role, is_removed, raw) FROM STDIN") as cp:
+            with self.conn.cursor().copy(
+                "COPY members (id, email, name, role, is_removed, raw) FROM STDIN"
+            ) as cp:
                 for m in by_email.values():
-                    cp.write_row((m["id"], m["email"].lower(), m.get("name"), m.get("role"), m.get("isRemoved"), json.dumps(m)))
+                    cp.write_row(
+                        (
+                            m["id"],
+                            m["email"].lower(),
+                            m.get("name"),
+                            m.get("role"),
+                            m.get("isRemoved"),
+                            json.dumps(m),
+                        )
+                    )
 
     def replace_directory_groups(self, groups: list[tuple[dict, list[dict]]]) -> None:
         with self.conn.transaction():
@@ -274,7 +334,10 @@ class Store:
     def upsert_bugbot(self, reviews: list[dict]) -> int:
         with self.conn.transaction():
             for r in reviews:
-                key = r.get("request_id") or hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
+                key = (
+                    r.get("request_id")
+                    or hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()
+                )
                 self.conn.execute(
                     """INSERT INTO bugbot_reviews (request_id, raw, ts) VALUES (%s, %s, %s)
                        ON CONFLICT (request_id) DO UPDATE SET raw = EXCLUDED.raw, ts = EXCLUDED.ts, last_seen_at = now()""",
@@ -283,7 +346,9 @@ class Store:
         return len(reviews)
 
 
-def sync_usage(api: CursorApi, store: Store, start_ms: int, end_ms: int, job: str, watermark: str | None = None) -> str:
+def sync_usage(
+    api: CursorApi, store: Store, start_ms: int, end_ms: int, job: str, watermark: str | None = None
+) -> str:
     """With a watermark source, it advances after each complete chunk and the pass stops at the
     first incomplete one, so the next pass resumes there instead of skipping a gap. Without one
     (backfill) it reads every chunk and the run ends incomplete if any chunk was."""
@@ -298,7 +363,14 @@ def sync_usage(api: CursorApi, store: Store, start_ms: int, end_ms: int, job: st
             new += n
             log.info(
                 "usage %s..%s rows=%d unique=%d api_total=%s complete=%s new=%d stale_deleted=%d",
-                iso(a), iso(b), result.raw_rows, len(result.events), result.api_total, result.complete, n, deleted,
+                iso(a),
+                iso(b),
+                result.raw_rows,
+                len(result.events),
+                result.api_total,
+                result.complete,
+                n,
+                deleted,
             )
             if not result.complete:
                 log.warning("usage %s..%s incomplete after retries", iso(a), iso(b))
@@ -327,14 +399,24 @@ def paged(fetch, items_key: str) -> list[dict]:
 def sync_members(api: CursorApi, store: Store) -> list[dict]:
     members = api.get("/teams/members").get("teamMembers") or []
     store.replace_members(members)
-    log.info("members loaded=%d active=%d", len(members), sum(not m.get("isRemoved") for m in members))
+    log.info(
+        "members loaded=%d active=%d", len(members), sum(not m.get("isRemoved") for m in members)
+    )
     return members
 
 
 def sync_directory_groups(api: CursorApi, store: Store) -> None:
     groups = paged(lambda p: api.get("/teams/directory-groups", page=p, pageSize=200), "groups")
     with_members = [
-        (g, paged(lambda p, gid=g["id"]: api.get(f"/teams/directory-groups/{gid}/members", page=p, pageSize=200), "members"))
+        (
+            g,
+            paged(
+                lambda p, gid=g["id"]: api.get(
+                    f"/teams/directory-groups/{gid}/members", page=p, pageSize=200
+                ),
+                "members",
+            ),
+        )
         for g in groups
     ]
     store.replace_directory_groups(with_members)
@@ -350,7 +432,11 @@ def sync_bugbot(api: CursorApi, store: Store, start: date, end: date) -> None:
             last = min(cur + timedelta(days=29), end)
             reviews = paged(
                 lambda p, a=cur, b=last: api.get(
-                    "/analytics/team/bugbot-reviews", startDate=a.isoformat(), endDate=b.isoformat(), page=p, pageSize=250
+                    "/analytics/team/bugbot-reviews",
+                    startDate=a.isoformat(),
+                    endDate=b.isoformat(),
+                    page=p,
+                    pageSize=250,
                 ),
                 "data",
             )
@@ -369,7 +455,11 @@ def scheduled_sync(api: CursorApi, store: Store) -> None:
         _scheduled_sync(api, store)
     finally:
         used = api.requests - before
-        log.info("pass requests total=%d %s", sum(used.values()), " ".join(f"{k}={v}" for k, v in sorted(used.items())))
+        log.info(
+            "pass requests total=%d %s",
+            sum(used.values()),
+            " ".join(f"{k}={v}" for k, v in sorted(used.items())),
+        )
 
 
 def _scheduled_sync(api: CursorApi, store: Store) -> None:
@@ -377,21 +467,28 @@ def _scheduled_sync(api: CursorApi, store: Store) -> None:
     sync_members(api, store)
     sync_directory_groups(api, store)
     sync_usage_incremental(api, store, now_ms)
-    sync_bugbot_incremental(api, store, datetime.now(timezone.utc).date())
+    sync_bugbot_incremental(api, store, datetime.now(UTC).date())
 
 
 def sync_usage_incremental(api: CursorApi, store: Store, now_ms: int) -> None:
     """From the last complete window end minus OVERLAP_HOURS up to now. A gap of any length
     (laptop asleep, collector down) is caught up in CHUNK_HOURS chunks on the next pass."""
     wm = store.watermark("usage")
-    start = wm - int(OVERLAP_HOURS * HOUR_MS) if wm is not None else now_ms - INITIAL_LOOKBACK_HOURS * HOUR_MS
+    start = (
+        wm - int(OVERLAP_HOURS * HOUR_MS)
+        if wm is not None
+        else now_ms - INITIAL_LOOKBACK_HOURS * HOUR_MS
+    )
     sync_usage(api, store, start, now_ms, "usage-scheduled", watermark="usage")
 
 
 def sync_bugbot_incremental(api: CursorApi, store: Store, today: date) -> None:
     wm = store.watermark("bugbot")
-    start = (datetime.fromtimestamp(wm / 1000, tz=timezone.utc).date() - timedelta(days=1)) if wm is not None \
+    start = (
+        (datetime.fromtimestamp(wm / 1000, tz=UTC).date() - timedelta(days=1))
+        if wm is not None
         else today - timedelta(days=BUGBOT_LOOKBACK_DAYS)
+    )
     sync_bugbot(api, store, start, today)
     store.advance_watermark("bugbot", day_start_ms(today))
 
@@ -430,7 +527,9 @@ def run_pass(api: CursorApi) -> None:
 
 
 def main(argv: list[str]) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout
+    )
     if not argv:
         raise SystemExit(__doc__)
     cmd, args = argv[0], argv[1:]
@@ -453,10 +552,14 @@ def main(argv: list[str]) -> None:
         if cmd == "backfill":
             api = CursorApi(key)
             start, end = date.fromisoformat(args[0]), date.fromisoformat(args[1])
-            status = sync_usage(api, store, day_start_ms(start), day_start_ms(end) + DAY_MS - 1, "usage-backfill")
+            status = sync_usage(
+                api, store, day_start_ms(start), day_start_ms(end) + DAY_MS - 1, "usage-backfill"
+            )
             sync_bugbot(api, store, start, end)
             if status != "ok":
-                raise SystemExit("backfill incomplete: some windows returned fewer events than the API's count; run it again")
+                raise SystemExit(
+                    "backfill incomplete: some windows returned fewer events than the API's count; run it again"
+                )
         elif cmd == "reconcile":
             reconcile(store, date.fromisoformat(args[0]), date.fromisoformat(args[1]))
         else:
